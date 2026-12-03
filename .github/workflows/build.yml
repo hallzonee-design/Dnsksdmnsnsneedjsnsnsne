@@ -1,0 +1,66 @@
+name: build-firmware
+
+on:
+  push:
+  workflow_dispatch:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install PlatformIO
+        run: |
+          pip install -q platformio
+          pio --version
+
+      - name: Build firmware + SPIFFS
+        run: |
+          set -e
+          if [ -f platformio.ini ]; then
+            D=.
+          else
+            Z=$(ls *.zip 2>/dev/null | head -n1)
+            [ -n "$Z" ] || { echo "ERROR: no platformio.ini and no zip"; ls -la; exit 1; }
+            rm -rf fw
+            mkdir fw
+            unzip -o -q "$Z" -d fw
+            P=$(find fw -name platformio.ini | head -n1)
+            [ -n "$P" ] || { echo "ERROR: platformio.ini not found"; exit 1; }
+            D=$(dirname "$P")
+          fi
+          cd "$D"
+          echo "Building in: $D"
+          pio run
+          mkdir -p "$GITHUB_WORKSPACE/artifacts"
+          BOOT="$HOME/.platformio/packages/framework-arduinoespressif32/tools/partitions/boot_app0.bin"
+          for E in cyd cyd2usb; do
+            B=".pio/build/$E"
+            [ -f "$B/firmware.bin" ] || { echo "ERROR: $B/firmware.bin missing"; exit 1; }
+            pio run -e "$E" -t buildfs
+            [ -f "$B/spiffs.bin" ] || { echo "ERROR: $B/spiffs.bin missing"; exit 1; }
+            cp "$B/firmware.bin" "$GITHUB_WORKSPACE/artifacts/app-$E.bin"
+            cp "$B/spiffs.bin" "$GITHUB_WORKSPACE/artifacts/spiffs-$E.bin"
+            python "$HOME/.platformio/packages/tool-esptoolpy/esptool.py" \
+              --chip esp32 merge_bin \
+              -o "$GITHUB_WORKSPACE/artifacts/full-$E.bin" \
+              --flash_mode dio --flash_freq 40m --flash_size 4MB \
+              0x1000 "$B/bootloader.bin" \
+              0x8000 "$B/partitions.bin" \
+              0xe000 "$BOOT" \
+              0x10000 "$B/firmware.bin" \
+              0x1F0000 "$B/spiffs.bin" || echo "merge skipped for $E"
+          done
+          ls -la "$GITHUB_WORKSPACE/artifacts"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: artifacts/
+          retention-days: 14
